@@ -17,6 +17,8 @@ const userSchema = new mongoose.Schema(
       bestStreak: { type: Number, default: 0, min: 0 }
     },
     friends: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    blockedUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    lastSeenAt: { type: Date, default: Date.now },
     settings: {
       theme: { type: String, enum: ["light", "dark", "system"], default: "system" },
       allowFriendRequests: { type: Boolean, default: true },

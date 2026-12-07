@@ -1,6 +1,8 @@
 import mongoose from "mongoose";
-import User from "../models/User.js";
+import FriendRequest from "../models/FriendRequest.js";
 import Match from "../models/Match.js";
+import User from "../models/User.js";
+import { isUserOnline } from "../sockets/presence.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { HttpError } from "../utils/httpError.js";
 
@@ -99,32 +101,115 @@ export const updateMe = asyncHandler(async (req, res) => {
   res.json({ user });
 });
 
+const buildRelationshipMaps = async (myId) => {
+  const [meDoc, blockedByOthers, pendingReqs] = await Promise.all([
+    User.findById(myId).select("friends blockedUsers").lean(),
+    User.find({ blockedUsers: myId }).select("_id").lean(),
+    FriendRequest.find({
+      status: "pending",
+      $or: [{ sender: myId }, { receiver: myId }]
+    }).lean()
+  ]);
+
+  const friendIds = new Set((meDoc?.friends || []).map((id) => String(id)));
+  const blockedIds = new Set([
+    ...(meDoc?.blockedUsers || []).map((id) => String(id)),
+    ...blockedByOthers.map((u) => String(u._id))
+  ]);
+
+  const outgoingByReceiver = new Map();
+  const incomingBySender = new Map();
+  for (const r of pendingReqs) {
+    const s = String(r.sender);
+    const rec = String(r.receiver);
+    if (s === String(myId)) outgoingByReceiver.set(rec, String(r._id));
+    else if (rec === String(myId)) incomingBySender.set(s, String(r._id));
+  }
+
+  return { friendIds, blockedIds, outgoingByReceiver, incomingBySender };
+};
+
+const enrichPublicUser = (u, { friendIds, outgoingByReceiver, incomingBySender }) => {
+  const id = String(u._id);
+  const outgoingReqId = outgoingByReceiver.get(id) || null;
+  const incomingReqId = incomingBySender.get(id) || null;
+  return {
+    _id: u._id,
+    username: u.username,
+    name: u.name,
+    avatar: u.avatar,
+    stats: u.stats ? { xp: Number(u.stats.xp || 0), wins: Number(u.stats.wins || 0) } : undefined,
+    online: isUserOnline(id),
+    lastSeenAt: u.lastSeenAt || null,
+    isFriend: friendIds.has(id),
+    isPendingOutgoing: Boolean(outgoingReqId),
+    isPendingIncoming: Boolean(incomingReqId),
+    requestId: outgoingReqId || incomingReqId || null
+  };
+};
+
 export const search = asyncHandler(async (req, res) => {
   const q = String(req.query?.q || "").trim();
+  const page = Math.max(1, Number(req.query?.page || 1));
+  const limit = Math.min(25, Math.max(1, Number(req.query?.limit || 15)));
+  const skip = (page - 1) * limit;
   const safeQ = q ? escapeRegex(q) : "";
 
-  const me = await User.findById(req.user.id).select("friends");
-  const friendIds = new Set((me?.friends || []).map((id) => String(id)));
+  const rel = await buildRelationshipMaps(req.user.id);
+  const excludedIds = [
+    new mongoose.Types.ObjectId(req.user.id),
+    ...Array.from(rel.friendIds).filter(mongoose.isValidObjectId).map((id) => new mongoose.Types.ObjectId(id)),
+    ...Array.from(rel.blockedIds).filter(mongoose.isValidObjectId).map((id) => new mongoose.Types.ObjectId(id))
+  ];
 
   const query = {
-    _id: { $ne: req.user.id }
+    _id: { $nin: excludedIds }
   };
   if (safeQ) {
-    query.$or = [
+    const orClauses = [
       { username: { $regex: safeQ, $options: "i" } },
       { name: { $regex: safeQ, $options: "i" } }
     ];
+    if (mongoose.isValidObjectId(q)) {
+      orClauses.push({ _id: new mongoose.Types.ObjectId(q) });
+    }
+    query.$or = orClauses;
   }
 
   const users = await User.find(query)
-    .select("username name avatar")
+    .select("username name avatar lastSeenAt stats.xp stats.wins")
     .sort({ username: 1 })
-    .limit(20)
+    .skip(skip)
+    .limit(limit + 1)
     .lean();
 
-  const enriched = users.map((u) => ({
-    ...u,
-    isFriend: friendIds.has(String(u._id))
-  }));
+  const hasMore = users.length > limit;
+  const slice = hasMore ? users.slice(0, limit) : users;
+  const enriched = slice.map((u) => enrichPublicUser(u, rel));
+
+  res.json({ users: enriched, page, hasMore });
+});
+
+export const suggested = asyncHandler(async (req, res) => {
+  const limit = Math.min(20, Math.max(1, Number(req.query?.limit || 10)));
+  const rel = await buildRelationshipMaps(req.user.id);
+
+  const excludedIds = [
+    new mongoose.Types.ObjectId(req.user.id),
+    ...Array.from(rel.friendIds).filter(mongoose.isValidObjectId).map((id) => new mongoose.Types.ObjectId(id)),
+    ...Array.from(rel.blockedIds).filter(mongoose.isValidObjectId).map((id) => new mongoose.Types.ObjectId(id))
+  ];
+
+  const candidates = await User.find({ _id: { $nin: excludedIds } })
+    .select("username name avatar lastSeenAt stats.xp stats.wins")
+    .sort({ lastSeenAt: -1, "stats.xp": -1 })
+    .limit(limit * 2)
+    .lean();
+
+  const enriched = candidates
+    .map((u) => enrichPublicUser(u, rel))
+    .sort((a, b) => Number(b.online) - Number(a.online))
+    .slice(0, limit);
+
   res.json({ users: enriched });
 });

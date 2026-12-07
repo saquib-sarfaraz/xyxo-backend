@@ -2,6 +2,12 @@ import mongoose from "mongoose";
 
 const gameSchema = new mongoose.Schema(
   {
+    roomCode: {
+      type: String,
+      unique: true,
+      sparse: true,
+      match: /^[0-9]{10}$/
+    },
     players: {
       type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
       default: () => [],
@@ -30,6 +36,9 @@ const gameSchema = new mongoose.Schema(
       default: () => []
     },
     isProcessing: { type: Boolean, default: false },
+    roundId: { type: Number, default: 1 },
+    moveSeq: { type: Number, default: 0 },
+    lastMoveId: { type: String, default: "" },
     frozenPlayer: { type: String, enum: ["X", "O", ""], default: "" },
     powerUpUsed: { type: String, enum: ["freeze", "remove", ""], default: "" },
     powerUpTarget: { type: Number, min: 0, max: 8 },

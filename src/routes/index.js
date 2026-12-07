@@ -5,6 +5,7 @@ import userRoutes from "./userRoutes.js";
 import friendRoutes from "./friendRoutes.js";
 import notificationRoutes from "./notificationRoutes.js";
 import gameRoutes from "./gameRoutes.js";
+import invitationRoutes from "./invitationRoutes.js";
 import leaderboardRoutes from "./leaderboardRoutes.js";
 
 const router = Router();
@@ -19,6 +20,7 @@ router.use("/users", userRoutes);
 router.use("/friends", friendRoutes);
 router.use("/notifications", notificationRoutes);
 router.use("/games", gameRoutes);
+router.use("/invitations", invitationRoutes);
 router.use("/leaderboard", leaderboardRoutes);
 
 export default router;

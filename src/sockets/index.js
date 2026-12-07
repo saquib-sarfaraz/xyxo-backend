@@ -9,10 +9,18 @@ import {
   joinGame,
   leaveGame,
   makeMove,
+  processMove,
   restartGame,
+  restartMatch,
   voteRematch
 } from "../services/gameService.js";
+import {
+  acceptInvitation,
+  declineInvitation,
+  sendInvitation
+} from "../services/invitationService.js";
 import { createNotification } from "../services/notificationService.js";
+import { addOnlineSocket, isUserOnline, removeOnlineSocket } from "./presence.js";
 import { HttpError } from "../utils/httpError.js";
 
 let ioRef = null;
@@ -160,7 +168,7 @@ const clearRestartTimer = (gameId) => {
 };
 
 const scheduleAutoRestart = (io, game) => {
-  const gameId = String(game?._id || "");
+  const gameId = String(game?.roomCode || game?.roomId || game?.id || game?._id || "");
   if (!gameId) return;
 
   const isFinished = game?.status === "finished" && !!game?.winner;
@@ -315,11 +323,37 @@ export const initSocket = (httpServer) => {
     debug("socket connect_error", { message: err?.message, data: err?.data });
   });
 
+  const notifyFriendsPresence = async (userId, online, lastSeenAt = null) => {
+    try {
+      const me = await User.findById(userId).select("friends").lean();
+      const friendIds = me?.friends || [];
+      for (const fid of friendIds) {
+        const friendId = String(fid);
+        if (isUserOnline(friendId)) {
+          emitToUser(io, friendId, "friend:presence", {
+            userId: String(userId),
+            online,
+            lastSeenAt
+          });
+        }
+      }
+    } catch (err) {
+      debug("presence notify failed", { userId, error: err?.message });
+    }
+  };
+
   io.on("connection", (socket) => {
     debug("connected", { socketId: socket.id, userId: socket.data.userId });
     socket.data.joinedGameIds = new Set();
     socket.join(userRoom(socket.data.userId));
     debug("joined user room", { userId: socket.data.userId, room: userRoom(socket.data.userId) });
+
+    if (socket.data.userId && socket.data.userId !== "test-user") {
+      const becameOnline = addOnlineSocket(socket.data.userId, socket.id);
+      if (becameOnline) {
+        notifyFriendsPresence(socket.data.userId, true, null);
+      }
+    }
 
     socket.onAny((eventName, ...args) => {
       if (!SOCKET_DEBUG) return;
@@ -333,6 +367,14 @@ export const initSocket = (httpServer) => {
 
     socket.on("disconnect", (reason) => {
       debug("disconnected", { socketId: socket.id, userId: socket.data.userId, reason });
+      if (socket.data.userId && socket.data.userId !== "test-user") {
+        const becameOffline = removeOnlineSocket(socket.data.userId, socket.id);
+        if (becameOffline) {
+          const now = new Date();
+          User.updateOne({ _id: socket.data.userId }, { $set: { lastSeenAt: now } }).catch(() => {});
+          notifyFriendsPresence(socket.data.userId, false, now.toISOString());
+        }
+      }
     });
 
     socket.on("leaderboard:request", async (_data, ack) => {
@@ -499,29 +541,17 @@ export const initSocket = (httpServer) => {
 
     socket.on("game:invite", async (data, ack) => {
       try {
-        const toUserId = String(data?.toUserId || "");
-        const gameId = String(data?.gameId || "");
+        const toUserId = String(data?.toUserId || data?.recipientId || "");
+        const gameId = String(data?.gameId || data?.roomCode || "");
+        const matchType = data?.matchType || "private";
         if (!mongoose.isValidObjectId(toUserId)) throw new HttpError(400, "Invalid target user");
-        if (!gameId) throw new HttpError(400, "Missing game id");
 
-        const [fromUser, toUser, game] = await Promise.all([
-          User.findById(socket.data.userId).select("username name avatar"),
-          User.findById(toUserId).select("username name avatar"),
-          getGame(gameId, socket.data.userId)
-        ]);
-        if (!fromUser || !toUser) throw new HttpError(404, "User not found");
-
-        await createNotification(toUserId, {
-          type: "game_invite",
-          message: `${fromUser.username} invited you to a game`
+        const payload = await sendInvitation({
+          senderId: socket.data.userId,
+          recipientId: toUserId,
+          matchType,
+          roomCode: gameId
         });
-
-        const payload = {
-          fromUser: compactUser(fromUser),
-          gameId,
-          gameStatus: game?.status || "waiting"
-        };
-        emitToUser(io, toUserId, "game:invite:received", payload);
         if (typeof ack === "function") ack({ ok: true, ...payload });
       } catch (err) {
         const error = err instanceof HttpError ? err.message : "Invite failed";
@@ -531,23 +561,53 @@ export const initSocket = (httpServer) => {
 
     socket.on("game:invite:accept", async (data, ack) => {
       try {
+        const invitationId = String(data?.invitationId || "");
+        if (invitationId) {
+          const result = await acceptInvitation({
+            invitationId,
+            userId: socket.data.userId
+          });
+          if (typeof ack === "function") ack({ ok: true, ...result });
+          return;
+        }
+
         const gameId = String(data?.gameId || "");
-        if (!gameId) throw new HttpError(400, "Missing game id");
+        if (!gameId) throw new HttpError(400, "Missing game id or invitationId");
 
         clearLeaveGrace(gameId, socket.data.userId);
         const game = await joinGame(gameId, socket.data.userId);
-        socket.data.joinedGameIds.add(gameId);
-        addPresence(gameId, socket.data.userId, socket.id);
-        socket.join(gameId);
+        const roomKey = String(game?.roomCode || game?.roomId || gameId);
+        socket.data.joinedGameIds.add(roomKey);
+        addPresence(roomKey, socket.data.userId, socket.id);
+        socket.join(roomKey);
 
-        const payload = emitGameUpdate(io, gameId, game);
+        const payload = emitGameUpdate(io, roomKey, game);
         if (game?.status === "playing" && Array.isArray(game?.players) && game.players.length === 2) {
-          io.to(gameId).emit("game:start", payload);
+          io.to(roomKey).emit("game:start", payload);
+          io.to(roomKey).emit("game:started", { roomCode: roomKey, gameId: roomKey, game });
         }
 
         if (typeof ack === "function") ack({ ok: true, ...payload });
       } catch (err) {
         const error = err instanceof HttpError ? err.message : "Invite accept failed";
+        if (typeof ack === "function") ack({ ok: false, error });
+      }
+    });
+
+    socket.on("game:invite:reject", async (data, ack) => {
+      try {
+        const invitationId = String(data?.invitationId || "");
+        if (invitationId) {
+          const result = await declineInvitation({
+            invitationId,
+            userId: socket.data.userId
+          });
+          if (typeof ack === "function") ack({ ok: true, ...result });
+          return;
+        }
+        if (typeof ack === "function") ack({ ok: true });
+      } catch (err) {
+        const error = err instanceof HttpError ? err.message : "Decline failed";
         if (typeof ack === "function") ack({ ok: false, error });
       }
     });
@@ -638,20 +698,30 @@ export const initSocket = (httpServer) => {
 
     socket.on("game:move", async (data, ack) => {
       try {
-        const gameId = data?.gameId;
+        const gameId = String(data?.gameId || "").trim();
         const index = data?.index;
-        const moveId = data?.moveId || null;
+        const moveId = data?.moveId ? String(data.moveId) : null;
         const powerUp = data?.powerUp || null;
         const powerUpTarget = data?.powerUpTarget ?? null;
         debug("MOVE request", { gameId, userId: socket.data.userId, index, moveId, powerUp, powerUpTarget });
+        if (!gameId) throw new HttpError(400, "Missing gameId");
         if (!Number.isInteger(index) || index < 0 || index > 8) {
           throw new HttpError(400, "Invalid move index");
         }
-        const game = await makeMove(gameId, socket.data.userId, index, powerUp, powerUpTarget);
-        debug("MOVE applied", { gameId, turn: game?.turn, winner: game?.winner, board: game?.board });
-        const payload = broadcastGameUpdate(gameId, game, moveId);
-        debug("MOVE emitted", { gameId, moveId });
-        if (typeof ack === "function") ack({ ok: true, ...payload });
+        const { game, duplicate, serverMs } = await processMove(
+          gameId,
+          socket.data.userId,
+          index,
+          powerUp,
+          powerUpTarget,
+          moveId,
+          data?.roundId ?? null
+        );
+        const roomKey = String(game?.roomCode || game?.roomId || gameId);
+        const payload = duplicate
+          ? toGameUpdatePayload(game)
+          : broadcastGameUpdate(roomKey, game, moveId);
+        if (typeof ack === "function") ack({ ok: true, ...payload, duplicate, serverMs });
       } catch (err) {
         const msg = err instanceof HttpError ? err.message : "Move failed";
         debug("MOVE failed", { gameId: data?.gameId, userId: socket.data.userId, error: msg });
@@ -662,13 +732,13 @@ export const initSocket = (httpServer) => {
 
     socket.on("game:freeze", async (data, ack) => {
       try {
-        const gameId = data?.gameId;
+        const gameId = String(data?.gameId || "").trim();
         if (!gameId) throw new HttpError(400, "Missing gameId");
         debug("FREEZE request", { gameId, userId: socket.data.userId });
-        const game = await makeMove(gameId, socket.data.userId, -1, "freeze", null);
-        debug("FREEZE applied", { gameId, frozenPlayer: game?.frozenPlayer });
-        const payload = broadcastGameUpdate(gameId, game);
-        if (typeof ack === "function") ack({ ok: true, ...payload });
+        const { game, serverMs } = await processMove(gameId, socket.data.userId, -1, "freeze", null);
+        const roomKey = String(game?.roomCode || game?.roomId || gameId);
+        const payload = broadcastGameUpdate(roomKey, game);
+        if (typeof ack === "function") ack({ ok: true, ...payload, serverMs });
       } catch (err) {
         const msg = err instanceof HttpError ? err.message : "Freeze failed";
         debug("FREEZE failed", { gameId: data?.gameId, userId: socket.data.userId, error: msg });
@@ -679,17 +749,17 @@ export const initSocket = (httpServer) => {
 
     socket.on("game:remove", async (data, ack) => {
       try {
-        const gameId = data?.gameId;
-        const targetIndex = data?.targetIndex;
+        const gameId = String(data?.gameId || "").trim();
+        const targetIndex = data?.targetIndex ?? data?.index;
         if (!gameId) throw new HttpError(400, "Missing gameId");
         if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex > 8) {
           throw new HttpError(400, "Invalid target index");
         }
         debug("REMOVE request", { gameId, userId: socket.data.userId, targetIndex });
-        const game = await makeMove(gameId, socket.data.userId, -1, "remove", targetIndex);
-        debug("REMOVE applied", { gameId, targetIndex, board: game?.board });
-        const payload = broadcastGameUpdate(gameId, game);
-        if (typeof ack === "function") ack({ ok: true, ...payload });
+        const { game, serverMs } = await processMove(gameId, socket.data.userId, -1, "remove", targetIndex);
+        const roomKey = String(game?.roomCode || game?.roomId || gameId);
+        const payload = broadcastGameUpdate(roomKey, game);
+        if (typeof ack === "function") ack({ ok: true, ...payload, serverMs });
       } catch (err) {
         const msg = err instanceof HttpError ? err.message : "Remove failed";
         debug("REMOVE failed", { gameId: data?.gameId, userId: socket.data.userId, error: msg });
@@ -725,6 +795,28 @@ export const initSocket = (httpServer) => {
       }
     });
 
+    socket.on("game:restart", async (data, ack) => {
+      try {
+        const gameId = String(data?.gameId || "").trim();
+        if (!gameId) throw new HttpError(400, "Missing gameId");
+        const expectedRoundId = data?.roundId ?? null;
+        debug("RESTART request", { gameId, userId: socket.data.userId, expectedRoundId });
+
+        const game = await restartMatch(gameId, socket.data.userId, expectedRoundId);
+        const roomKey = String(game?.roomCode || game?.roomId || gameId);
+        clearRestartTimer(roomKey);
+
+        const payload = emitGameUpdate(io, roomKey, game);
+        io.to(roomKey).emit("game:restarted", payload);
+        if (typeof ack === "function") ack({ ok: true, ...payload });
+      } catch (err) {
+        const msg = err instanceof HttpError ? err.message : "Restart failed";
+        debug("RESTART failed", { gameId: data?.gameId, userId: socket.data.userId, error: msg });
+        socket.emit("game:error", { error: msg });
+        if (typeof ack === "function") ack({ ok: false, error: msg });
+      }
+    });
+
     socket.on("disconnecting", () => {
       const rooms = [...socket.rooms].filter((r) => r !== socket.id);
       for (const room of rooms) {
@@ -739,20 +831,23 @@ export const initSocket = (httpServer) => {
 
 export const getIO = () => ioRef;
 
-export const broadcastGameUpdate = async (gameId, game, moveId = null) => {
+export const broadcastGameUpdate = (gameId, game, moveId = null) => {
   if (!ioRef) return null;
-  const id = gameId || String(game?._id || "");
+  const id = gameId || String(game?.roomCode || game?.roomId || game?.id || game?._id || "");
   if (!id) return null;
   const payload = emitGameUpdate(ioRef, id, game, moveId);
   scheduleAutoRestart(ioRef, game);
   if (game?.status === "finished" && (game?.winner === "X" || game?.winner === "O" || game?.winner === "DRAW")) {
-    try {
-      const leaderboard = await fetchLeaderboardData();
-      ioRef.emit("leaderboard:update", { at: Date.now(), leaderboard, gameId: id, winner: game?.winner });
-    } catch (err) {
-      debug("leaderboard emit failed", { error: err?.message });
-      ioRef.emit("leaderboard:update", { at: Date.now(), gameId: id, winner: game?.winner });
-    }
+    setImmediate(() => {
+      fetchLeaderboardData()
+        .then((leaderboard) => {
+          ioRef.emit("leaderboard:update", { at: Date.now(), leaderboard, gameId: id, winner: game?.winner });
+        })
+        .catch((err) => {
+          debug("leaderboard emit failed", { error: err?.message });
+          ioRef.emit("leaderboard:update", { at: Date.now(), gameId: id, winner: game?.winner });
+        });
+    });
   }
   return payload;
 };
